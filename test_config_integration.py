@@ -48,6 +48,11 @@ class TestConfigIntegration:
         self.env = os.environ.copy()
         self.env['HOME'] = self.test_dir
         self.env['USERPROFILE'] = self.test_dir  # Windows
+        # HOME is redirected, so git has no identity: provide one for the initial commit
+        for _k in ('GIT_AUTHOR_NAME', 'GIT_COMMITTER_NAME'):
+            self.env.setdefault(_k, 'gradleInit test')
+        for _k in ('GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_EMAIL'):
+            self.env.setdefault(_k, 'test@example.com')
         
         # Get gradleInit.py path
         self.gradleInit_py = Path(__file__).parent / "gradleInit.py"

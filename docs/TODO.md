@@ -12,12 +12,12 @@
 
 
 
-## Aktueller Stand (v0077)
+## Aktueller Stand (v0080)
 
 gradleInit ist ein Python-basiertes Tool zur Generierung von Kotlin/Gradle-Projekten aus Templates.
 Verwendet Jinja2 fuer Template-Verarbeitung mit inline Hint-System.
-SCRIPT_VERSION (semantisch, Git-Repo) ist aktuell 1.12.11; die 4-stellige AI-Versionierung
-ist davon getrennt und laeuft linear (zuletzt v0077).
+SCRIPT_VERSION (semantisch, Git-Repo) ist aktuell 1.13.1; die 4-stellige AI-Versionierung
+ist davon getrennt und laeuft linear (zuletzt v0080).
 
 Hinweis zur History: Die Versionstabelle unten ist zwischen v0023 und v0024 unvollstaendig.
 Einige Features (erweiterte Hint-Syntax mit Regex, Template-Compilation-Cache) sind im Code
@@ -38,6 +38,107 @@ Hauptfeatures:
 - --latest Flag fuer @* statt @pin Version-Constraints
 
 ## Aktuelle Arbeit
+
+v0080: Modul-Prompt unter Windows (EOFError), TestStaleConfigGeneration non-interactive
+
+Befund aus dem v0079-Lauf auf bootes (test_gradleInit jetzt 81 Tests): 16 FAIL + 1 ERROR,
+alle in TestStaleConfigGeneration, alle mit derselben Ursache - "Download optional
+modules? [Y/n]:" gefolgt von EOFError. Der Test uebergibt stdin=subprocess.DEVNULL, aber
+unter Windows liefert sys.stdin.isatty() fuer das NUL-Device True, also griff der
+Non-interactive-Guard nicht, der Prompt wurde angezeigt und input() starb am EOF.
+Unter Linux (CI, Sandbox) ist isatty() False, darum war es dort nie sichtbar.
+- gradleInit.py ensure_modules(): EOFError um input() wird wie ein "n" behandelt
+  (Hinweis auf 'gradleInit modules --download'), kein Traceback mehr.
+- test_gradleInit.py TestStaleConfigGeneration._run_init: --no-interactive, damit der
+  Prompt gar nicht erreicht wird (auto_download=False); die uebrigen init-Aufrufe in
+  den Tests hatten das Flag schon.
+- Betroffene Repos: gradleInit (gradleInit.py, test_gradleInit.py).
+  Templates unveraendert.
+
+v0079: run_all_tests.sh fuehrt test_gradleInit.py vollstaendig aus
+
+Befund aus dem v0078-Lauf auf bootes (15 Module, 0 failed, alle Gradle-Builds mit dem
+neuen Package-Layout gruen): test_gradleInit.py meldete "Ran 23 tests" - run_tests()
+baute eine handverlesene Suite aus fuenf Klassen (URL-Parsing, TemplateGeneration,
+Integration, Jinja2Features, Performance). Die seit v0064 dazugekommenen 19 Klassen
+(RepositoryPolicy, JavaSingle, KotlinLibrary, DetectRootGroup, GradlewExecutableBit,
+PackageDerivation, NextFreeServerPort, ReadmeBadgeSync, WriteLicenseFile, ...) liefen
+lokal nie, nur per 'python -m unittest' und in CI.
+- run_tests(): loader.loadTestsFromModule(sys.modules[__name__]) statt der Liste;
+  lokaler Lauf und CI pruefen dieselbe Menge.
+- test_debug_version.py: GIT_AUTHOR_*/GIT_COMMITTER_* im Testenv (HOME umgeleitet,
+  Initial-Commit scheiterte mit "Author identity unknown"; war nur eine Warnung).
+- Betroffene Repos: gradleInit (test_gradleInit.py, test_debug_version.py).
+  Templates unveraendert.
+
+v0078: Subprojekt-Packages und -Ports, kotlin-library, README-Pflege, CI am SSoT
+
+Ausloeser: Aufbau von entSwiX (multiproject-root + 2x ktor + Library von Hand) am 9.12.
+Zehn Befunde aus dem Review des generierten Projekts, dazu die offenen ci.yml-Punkte
+aus v0077. Build-Tests (Gradle) hier nicht ausfuehrbar (kein JDK 25, services.gradle.org
+gesperrt); alle Python-Tests gruen (test_gradleInit ohne *_gradle_build: 78, uebrige
+Module 131). run_all_tests.sh auf bootes ist der Nachweis fuer die Build-Tests.
+
+- Package pro Subprojekt: beide ktor-Module bekamen 'package ch.entrisbanking.entswix'
+  und damit dieselbe ApplicationKt/Message. Neu apply_package_context(): Kontextvariablen
+  package und package_path; bei init ist package die Group, bei subproject
+  <Root-Group>.<Modul-Suffix> (module_package_suffix: fileact-connector -> fileact.connector,
+  Ziffer am Anfang -> '_', Keyword -> Suffix '_'); --config package=... ueberschreibt.
+  Alle Templates: 'package {{ package }}', mainClass/yaml-Modul/Logger auf {{ package }},
+  Implementation-Vendor bleibt {{ group }}. Quellen liegen jetzt in Package-Verzeichnissen
+  (src/main/kotlin/{{ package_path }}/..., java-* von group_path auf package_path).
+  Subproject-Handler druckt 'Package: ...'.
+- Port pro Service: ktor und springboot deklarieren server_port (TEMPLATE.md, Default 8080);
+  bei subproject nimmt next_free_server_port() den naechsten freien Port nach den
+  application.yaml/.properties der vorhandenen Module (8080, 8081, ...); --config
+  server_port=... ueberschreibt. README der beiden Templates zeigt den Port.
+- kotlin-library (neues Template, aus java-library abgeleitet): kotlin-jvm + java-library,
+  kein main, withSourcesJar, kotlin.test + JUnit 6 + AssertJ + MockK, Kover-Gate, SBOM
+  LIBRARY. Standalone mit maven-publish (enable_publish, Default true): Publikation
+  'maven', Repository nur wenn URL bekannt (--config publish_repository_url=... oder
+  -PpublishRepositoryUrl), Credentials aus gradle.properties (publishUser/publishToken)
+  oder Umgebung (PUBLISH_USER/PUBLISH_TOKEN). README dokumentiert includeBuild(...) fuer
+  Konsumenten und den Katalog-Eintrag ohne @*. Subprojekt-Variante auf
+  kotlin-common-conventions ohne Publishing. In version_sync.TEMPLATES, beiden READMEs,
+  CI-Matrix und Full-Multiproject (shared) aufgenommen; TestKotlinLibraryTemplate (3).
+- README-Badges: sync_readme_badges() schreibt Kotlin/JDK/Gradle/Ktor/JavaFX/Spring-Boot-
+  Badges aus dem Katalog und dem Wrapper des Projekts - nach init (Ktor-Badge war bisher
+  leer, ktor_version ist keine Kontextvariable) und nach 'versions --update' (Badge blieb
+  auf dem Template-Default, z.B. 2.4.20 neben Katalog 2.5.0). Gradle-Badge in den
+  Templates auf {{ gradle_version }} statt '9.x', Spring-Boot-Badge auf die Katalogversion.
+- License-Badge: Templates rendern ihn nur, wenn license gesetzt und nicht Proprietary ist
+  ({{ license | replace('-', '--') }}); init schreibt LICENSE (write_license_file: MIT
+  Volltext mit Jahr und company/author, Apache-2.0/GPL-3.0 als SPDX-Platzhalter mit URL
+  und Warnung, sonst nichts). Vorher: MIT-Badge mit Link auf nicht vorhandene Datei.
+- README-Strukturblock: SubprojectGenerator._update_readme_structure() haengt
+  '<name>/  # <Template-Name> (subproject)' an den Block an, der mit '<root>/' beginnt.
+  multiproject-root/README.md listet jetzt auch java-common-conventions.
+- Kleinigkeiten: gradle-daemon-jvm.properties ohne abschliessenden Zeilenumbruch
+  (trim_blocks frass das '\n' hinter {% endif %}; Bloecke jetzt zeilenweise);
+  _merge_toml_content endet immer mit genau einem '\n' (Root-Katalog nach subproject war
+  ohne); .gitattributes: doppeltes '*.tf text eol=lf' (SPICE-Block) entfernt; ktor-Katalog
+  mit ktor-client-core/-cio/-content-negotiation/-mock; extract.sh.raw in allen 9
+  Templates auf den aktuellen Stand (sha 6c516c48...).
+- ci.yml: GRADLE_VERSION/KOTLIN_VERSION kommen aus dem SSoT (version_sync --check/--apply
+  pruefen und schreiben sie, CI_ENV_RE; TestCiEnv), setup-java@v5, test-kotlin-multi ohne
+  'gradle wrapper'-Schritt, Matrix um java-single/java-library/kotlin-library, Full-
+  Multiproject mit shared (kotlin-library) und tool (java-single) plus Pruefschritt fuer
+  getrennte Packages und Ports (api 8080, backend 8081).
+- release.sh: Preflight bricht ab, wenn eine getrackte Datei mit Shebang als 100644 im
+  Index liegt, und druckt die update-index-Zeilen.
+- Tests: TestPackageDerivation, TestNextFreeServerPort, TestReadmeBadgeSync,
+  TestWriteLicenseFile, TestKotlinLibraryTemplate, Erweiterung von
+  TestJavaSingleTemplate (Package-Suffix, zwei ktor-Subprojekte mit 8080/8081);
+  Testumgebungen mit umgeleitetem HOME setzen GIT_AUTHOR_*/GIT_COMMITTER_*.
+- Templates-Repo: update_all_versions.sh Zeile 24 hatte einen versehentlichen Tipper
+  ('update_all_versiogit ns.sh', uncommitted im Working Tree) - korrigiert.
+- Offen: kotlin-library-Build in CI (erster Lauf nach Push der Templates); Ktor-Templates
+  liefern noch keinen Client-Code (Katalogeintraege reichen fuer entSwiX);
+  Release 1.14.0 nach gruener CI.
+- Betroffene Repos: gradleInit (gradleInit.py, tools/version_sync.py, release.sh, ci.yml,
+  README, test_gradleInit.py, test_version_sync.py, test_config_integration.py),
+  gradleInitTemplates (alle Templates, neu kotlin-library, README, TEMPLATE_GUIDE,
+  update_all_versions.sh).
 
 v0077: kotlin-single (ohne Clikt) unter dem Kover-Ratchet; Build-Tests mit Kover
 

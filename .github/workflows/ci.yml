@@ -8,9 +8,11 @@ on:
   workflow_dispatch:
 
 env:
-  GRADLE_VERSION: "9.3.1"
+  # GRADLE_VERSION and KOTLIN_VERSION are managed by tools/version_sync.py
+  # (--check / --apply) from the SSoT in versions/; do not edit by hand.
+  GRADLE_VERSION: "9.9.3"
   JAVA_VERSION: "25"
-  KOTLIN_VERSION: "2.3.10"
+  KOTLIN_VERSION: "2.5.0"
   PYTHON_VERSION: "3.13"
 
 jobs:
@@ -78,7 +80,7 @@ jobs:
           python gradleInit.py templates --list
 
   # ==========================================================================
-  # Job 2: Test Single Templates (kotlin-single, ktor, springboot, kotlin-javaFX)
+  # Job 2: Test Single Templates (kotlin-single, ktor, springboot, java-*, kotlin-library)
   # ==========================================================================
   test-single-templates:
     name: Test ${{ matrix.template }}
@@ -93,6 +95,9 @@ jobs:
           - kotlin-single-clikt
           - ktor
           - springboot
+          - java-single
+          - java-library
+          - kotlin-library
         include:
           - template: kotlin-single
             config: ""
@@ -103,13 +108,19 @@ jobs:
             config: ""
           - template: springboot
             config: ""
+          - template: java-single
+            config: ""
+          - template: java-library
+            config: ""
+          - template: kotlin-library
+            config: ""
     
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: ${{ env.JAVA_VERSION }}
@@ -174,7 +185,7 @@ jobs:
         uses: actions/checkout@v4
       
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: ${{ env.JAVA_VERSION }}
@@ -223,7 +234,7 @@ jobs:
         uses: actions/checkout@v4
       
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: ${{ env.JAVA_VERSION }}
@@ -253,10 +264,6 @@ jobs:
             --template kotlin-multi \
             --group com.example
       
-      - name: Generate Gradle wrapper
-        working-directory: test-multi
-        run: gradle wrapper --gradle-version ${{ env.GRADLE_VERSION }}
-      
       - name: Build and test
         working-directory: test-multi
         run: |
@@ -276,7 +283,7 @@ jobs:
         uses: actions/checkout@v4
       
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: ${{ env.JAVA_VERSION }}
@@ -334,6 +341,26 @@ jobs:
           python ../gradleInit.py subproject backend \
             --template springboot \
             --group com.enterprise
+      
+      - name: Add kotlin-library subproject (shared model)
+        run: |
+          cd enterprise-app
+          python ../gradleInit.py subproject shared \
+            --template kotlin-library
+      
+      - name: Add java-single subproject (Java tool)
+        run: |
+          cd enterprise-app
+          python ../gradleInit.py subproject tool \
+            --template java-single
+      
+      - name: Check distinct packages and ports
+        working-directory: enterprise-app
+        run: |
+          grep -q "package com.enterprise.api" api/src/main/kotlin/com/enterprise/api/Application.kt
+          grep -q "package com.enterprise.backend" backend/src/main/kotlin/com/enterprise/backend/Application.kt
+          grep -q "port: 8080" api/src/main/resources/application.yaml
+          grep -q "server.port=8081" backend/src/main/resources/application.properties
       
       - name: Build entire multiproject
         working-directory: enterprise-app

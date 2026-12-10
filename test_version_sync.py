@@ -125,6 +125,29 @@ class TestToolDefaults(unittest.TestCase):
         self.assertIn("DEFAULT_GRADLE_VERSION", errors[0])
 
 
+class TestCiEnv(unittest.TestCase):
+    """The CI workflow's GRADLE_VERSION / KOTLIN_VERSION mirror the SSoT."""
+
+    CI = 'env:\n  GRADLE_VERSION: "9.3.1"\n  JAVA_VERSION: "25"\n  KOTLIN_VERSION: "2.3.10"\n'
+
+    def test_drift_is_error_and_missing_is_error(self):
+        ssot = {"gradle": "9.9.1", "kotlin": "2.4.21"}
+        errors = version_sync.check_ci_env(self.CI, ssot, "ci.yml")
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("GRADLE_VERSION is 9.3.1" in e for e in errors))
+        errors = version_sync.check_ci_env('env:\n  JAVA_VERSION: "25"\n', ssot, "ci.yml")
+        self.assertEqual(len(errors), 2, errors)
+
+    def test_apply_rewrites_only_managed_entries(self):
+        ssot = {"gradle": "9.9.1", "kotlin": "2.4.21"}
+        text, changes = version_sync.apply_ci_env(self.CI, ssot)
+        self.assertEqual(len(changes), 2, changes)
+        self.assertIn('GRADLE_VERSION: "9.9.1"', text)
+        self.assertIn('KOTLIN_VERSION: "2.4.21"', text)
+        self.assertIn('JAVA_VERSION: "25"', text)
+        self.assertEqual(version_sync.check_ci_env(text, ssot, "ci.yml"), [])
+
+
 class TestApplyFunctions(unittest.TestCase):
     def test_apply_span_updates_known_only(self):
         text = "<!--v:shadow-->9.0.0<!--/v--> <!--v:bogus-->1.0<!--/v-->"

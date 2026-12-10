@@ -46,7 +46,7 @@ SCOOP_DIR = os.environ.get('SCOOP')
 SCOOP_SHIMS_DIR = os.path.join(SCOOP_DIR, 'shims') if SCOOP_DIR else None
 
 # Default Gradle version
-DEFAULT_GRADLE_VERSION = "9.9.1"
+DEFAULT_GRADLE_VERSION = "9.9.3"
 GRADLE_VERSIONS_URL = "https://services.gradle.org/versions/all"
 
 # Default project values for a fresh config; also used as fallbacks when an older
@@ -56,7 +56,7 @@ DEFAULT_PROJECT_DEFAULTS = {
     'group': 'com.example',
     'version': '0.1.0',
     'gradle_version': DEFAULT_GRADLE_VERSION,
-    'kotlin_version': '2.4.21',
+    'kotlin_version': '2.5.0',
     'jdk_version': '25',
 }
 
@@ -1299,7 +1299,16 @@ class ModuleLoader:
 
         self._show_modules_prompt()
 
-        response = input("Download optional modules? [Y/n]: ").strip().lower()
+        try:
+            response = input("Download optional modules? [Y/n]: ").strip().lower()
+        except EOFError:
+            # stdin is not a terminal after all: on Windows isatty() is True
+            # for the NUL device, so a subprocess with stdin=DEVNULL gets here
+            # and input() raises. Treat it like a declined prompt.
+            print()
+            print_info("No input available - skipping module download")
+            print_info("Run: gradleInit modules --download")
+            return False
 
         if response in ['', 'y', 'yes', 'j', 'ja']:
             return self._download_modules()
@@ -3159,10 +3168,13 @@ class DynamicCLIBuilder:
                                         help='Template for the subproject: name, local template '
                                              'directory (contains TEMPLATE.md) or Git URL')
         subproject_parser.add_argument('--group', '-g',
-                                        help='Override group ID')
+                                        help='Override group ID (default: group of the root project)')
         subproject_parser.add_argument('--config', action='append',
                                         metavar='KEY=VALUE',
-                                        help='Set configuration value (can be used multiple times)')
+                                        help='Set configuration value (can be used multiple times); '
+                                             'package=... overrides the derived package '
+                                             '<root group>.<module suffix>, server_port=... the '
+                                             'next free port of server templates')
         subproject_parser.add_argument('--interactive', '-i', action='store_true',
                                         help='Interactive mode')
         subproject_parser.add_argument('--latest', action='store_true',
@@ -3314,10 +3326,8 @@ class ContextBuilder:
         context['timestamp'] = datetime.now().isoformat()
         context['year'] = datetime.now().year
         context['date'] = datetime.now().strftime('%Y-%m-%d')
-        # group_path: slash form of the group for Java package directories
-        # (src/main/java/{{ group_path }}/...). A Jinja filter would need '|' in
-        # the template path, which is an illegal file-name character on Windows.
-        context['group_path'] = str(context.get('group', '') or '').replace('.', '/')
+        # group_path / package / package_path (see apply_package_context)
+        apply_package_context(context)
 
         # 6. Template-specific defaults
         template_args = self.template_metadata.get_arguments()
@@ -3329,7 +3339,7 @@ class ContextBuilder:
                     # Variables without defaults get empty string (allows optional variables)
                     context[arg.context_key] = ""
 
-        context['group_path'] = str(context.get('group', '') or '').replace('.', '/')
+        apply_package_context(context)
         return context
 
     @staticmethod
@@ -3574,10 +3584,9 @@ class ProjectGenerator:
                         context[arg.context_key] = arg.default if arg.default is not None else ""
             except Exception:
                 pass
-        # group_path: slash form of the group for Java package directories;
-        # derived here so it is available however the context was assembled.
-        if 'group_path' not in context:
-            context['group_path'] = str(context.get('group', '') or '').replace('.', '/')
+        # group_path / package / package_path: derived here so they are available
+        # however the context was assembled (tests, scripted use).
+        apply_package_context(context)
         self.context = context
         self.target_path = target_path
         self.template_metadata = template_metadata
@@ -3623,6 +3632,15 @@ class ProjectGenerator:
                     "CLI option (e.g. --kotlin-version), the config defaults, or "
                     "--config, then generate again.")
                 return False
+
+            # 2c. LICENSE for the README badge (none for Proprietary)
+            license_file = write_license_file(self.target_path, self.context)
+            if license_file:
+                print_info(f"  [OK] LICENSE ({self.context.get('license')})")
+
+            # 2d. README badges from the generated catalog (template-specific
+            # versions such as Ktor are not context variables)
+            sync_readme_badges(self.target_path)
 
             # 3. Post-generation tasks
             self._run_post_generation_tasks()
@@ -3726,7 +3744,7 @@ class ProjectGenerator:
             write_text_lf(target_file, content)
 
             # Log the rendered path (e.g. src/main/java/com/example/X.java), not
-            # the template path with its {{ group_path }} placeholder.
+            # the template path with its {{ package_path }} placeholder.
             try:
                 shown = target_file.relative_to(self.target_path)
             except ValueError:
@@ -4042,10 +4060,10 @@ class SubprojectGenerator:
                         context[arg.context_key] = arg.default if arg.default is not None else ""
             except Exception:
                 pass
-        # group_path: slash form of the group for Java package directories;
-        # derived here so it is available however the context was assembled.
-        if 'group_path' not in context:
-            context['group_path'] = str(context.get('group', '') or '').replace('.', '/')
+        # group_path / package / package_path: the subproject package is the root
+        # group plus a suffix from the subproject name (fileact-connector ->
+        # ch.acme.fileact.connector), so modules never share a package.
+        apply_package_context(context, subproject_name)
         self.context = context
         self.root_path = root_path
         self.subproject_name = subproject_name
@@ -4094,6 +4112,9 @@ class SubprojectGenerator:
 
             # Update settings.gradle.kts
             self._update_settings()
+
+            # Root README: list the module in the project structure block
+            self._update_readme_structure()
 
             # Git add
             self._git_add()
@@ -4148,7 +4169,7 @@ class SubprojectGenerator:
             if item.name in raw_copy and self._should_skip(item.name):
                 continue
 
-            # Render template variables in the name (e.g. {{ group_path }} for
+            # Render template variables in the name (e.g. {{ package_path }} for
             # Java package directories), like ProjectGenerator does for init.
             try:
                 rendered_name = self.jinja_env.from_string(item.name).render(**self.context)
@@ -4369,7 +4390,9 @@ class SubprojectGenerator:
                             result += f'{comment}\n'
                         result += f'{entry_line}\n'
 
-        return result
+        # Always end the catalog with exactly one newline (the rstrip above
+        # drops it when entries are appended to an existing section).
+        return result.rstrip('\n') + '\n'
 
     def _update_settings(self):
         """Update settings.gradle.kts with include()"""
@@ -4393,6 +4416,40 @@ class SubprojectGenerator:
 
         write_text_lf(settings_file, content)
         print_info(f"  [OK] Added include(\"{self.subproject_name}\") to settings.gradle.kts")
+
+    def _update_readme_structure(self):
+        """
+        Add the subproject to the project-structure code block of the root
+        README (the fenced block that starts with '<root>/'). The block is the
+        first thing a reader looks at, and a root README that lists buildSrc
+        but not the modules is wrong from the first 'subproject' on.
+        """
+        readme = self.root_path / 'README.md'
+        if not readme.is_file():
+            return
+        try:
+            text = readme.read_text(encoding='utf-8')
+        except OSError:
+            return
+        root_name = self.root_path.name
+        block_re = re.compile(r'(```\n' + re.escape(root_name) + r'/\n)(.*?)(```)', re.DOTALL)
+        match = block_re.search(text)
+        if not match:
+            return
+        body = match.group(2)
+        entry = f'  {self.subproject_name}/'
+        if any(line.rstrip().startswith(entry) for line in body.splitlines()):
+            return
+        try:
+            kind = self.template_metadata.metadata.get('name') or self.template_path.name
+        except Exception:
+            kind = self.template_path.name
+        line = f'{entry:<27}# {kind} (subproject)\n'
+        if not body.endswith('\n'):
+            body += '\n'
+        new_text = text[:match.start(2)] + body + line + text[match.start(3):]
+        write_text_lf(readme, new_text)
+        print_info(f"  [OK] Added {self.subproject_name}/ to the project structure in README.md")
 
     def _git_add(self):
         """Run git add"""
@@ -4768,6 +4825,229 @@ def validate_cli_args_against_template(args: Dict[str, Any],
             errors.append(f"Argument '--{hint.name}': {error_msg}")
 
     return len(errors) == 0, errors
+
+
+# Java/Kotlin keywords that may not appear as a package segment.
+_PACKAGE_KEYWORDS = frozenset("""
+abstract assert boolean break byte case catch char class const continue default
+do double else enum extends final finally float for goto if implements import
+instanceof int interface long native new package private protected public return
+short static strictfp super switch synchronized this throw throws transient try
+void volatile while true false null fun val var object typealias when in is as
+""".split())
+
+
+def module_package_suffix(name: str) -> str:
+    """
+    Turn a module (subproject) name into a package suffix.
+
+    'fileact-connector' -> 'fileact.connector', 'My_Mod2' -> 'my.mod2',
+    '3d-view' -> '_3d.view', 'fun' -> 'fun_'. Every non-alphanumeric run becomes
+    a segment boundary, so the hyphenated Gradle project name and the package
+    stay recognisably related.
+    """
+    segments = []
+    for raw in re.split(r'[^A-Za-z0-9]+', name):
+        if not raw:
+            continue
+        seg = raw.lower()
+        if seg[0].isdigit():
+            seg = '_' + seg
+        if seg in _PACKAGE_KEYWORDS:
+            seg += '_'
+        segments.append(seg)
+    return '.'.join(segments)
+
+
+def apply_package_context(context: Dict[str, Any], subproject_name: Optional[str] = None) -> None:
+    """
+    Derive the package variables from the group.
+
+    group_path:   slash form of the group (src/main/java/{{ group_path }}/...).
+    package:      the Java/Kotlin package of the generated sources. For 'init'
+                  it is the group itself; for 'subproject' it is the root group
+                  plus a suffix from the subproject name, so two modules in one
+                  multiproject never share a package (two ApplicationKt in
+                  ch.acme.app). An explicit 'package' (--config package=...)
+                  is kept as given.
+    package_path: slash form of the package, for template paths.
+
+    A Jinja filter would need '|' in the template path, which is an illegal
+    file-name character on Windows, hence precomputed variables.
+    """
+    group = str(context.get('group', '') or '')
+    context['group_path'] = group.replace('.', '/')
+    if not context.get('package'):
+        if subproject_name:
+            suffix = module_package_suffix(subproject_name)
+            context['package'] = '.'.join(part for part in (group, suffix) if part)
+        else:
+            context['package'] = group
+    context['package_path'] = str(context['package']).replace('.', '/')
+
+
+SERVER_PORT_RES = (
+    # Ktor application.yaml:  port: 8080   (under ktor.deployment)
+    re.compile(r'^\s*port:\s*"?(\d{2,5})"?\s*$', re.MULTILINE),
+    # Spring Boot application.properties / .yaml: server.port=8080 / port: 8080
+    re.compile(r'^\s*server\.port\s*=\s*(\d{2,5})\s*$', re.MULTILINE),
+)
+
+
+def used_server_ports(root_path: Path) -> List[int]:
+    """
+    Ports already taken by services in a multiproject, read from the modules'
+    main resources (Ktor application.yaml, Spring Boot application.properties
+    and application.yaml). Build output and the root itself are ignored.
+    """
+    ports: List[int] = []
+    for name in ('application.yaml', 'application.yml', 'application.properties'):
+        for cfg in root_path.glob(f'*/src/main/resources/{name}'):
+            try:
+                text = cfg.read_text(encoding='utf-8')
+            except OSError:
+                continue
+            for pattern in SERVER_PORT_RES:
+                ports.extend(int(m) for m in pattern.findall(text))
+    return sorted(set(ports))
+
+
+def next_free_server_port(root_path: Path, default: int = 8080) -> int:
+    """
+    The port for a new service module: the default when no module listens yet,
+    otherwise one above the highest port in use (8080, 8081, ...). Two Ktor
+    modules generated into one root must not both claim 8080.
+    """
+    used = used_server_ports(root_path)
+    return max(used) + 1 if used else default
+
+
+MIT_LICENSE_TEXT = """MIT License
+
+Copyright (c) {year} {holder}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+# Licenses whose full text is too long to embed: LICENSE gets the SPDX
+# identifier and the canonical URL, and the user is told to replace it.
+LICENSE_URLS = {
+    'Apache-2.0': 'https://www.apache.org/licenses/LICENSE-2.0.txt',
+    'GPL-3.0': 'https://www.gnu.org/licenses/gpl-3.0.txt',
+}
+
+
+def write_license_file(target_path: Path, context: Dict[str, Any]) -> Optional[Path]:
+    """
+    Write LICENSE for the license in the context (config custom.license or
+    --license). The README badge links to LICENSE, so the file must exist
+    whenever the badge is rendered: MIT gets the full text, Apache-2.0 and
+    GPL-3.0 a placeholder with the canonical URL, Proprietary and an empty
+    value get no file (the templates render no badge then). An existing
+    LICENSE (from the template) is left alone.
+    """
+    license_id = str(context.get('license', '') or '').strip()
+    if not license_id or license_id.lower() == 'proprietary':
+        return None
+    target = target_path / 'LICENSE'
+    if target.exists():
+        return target
+    holder = (context.get('company') or context.get('author') or '').strip() or 'the authors'
+    year = context.get('year') or datetime.now().year
+    if license_id == 'MIT':
+        write_text_lf(target, MIT_LICENSE_TEXT.format(year=year, holder=holder))
+    elif license_id in LICENSE_URLS:
+        write_text_lf(target, (
+            f"SPDX-License-Identifier: {license_id}\n"
+            f"Copyright (c) {year} {holder}\n\n"
+            f"Replace this file with the full license text from\n"
+            f"{LICENSE_URLS[license_id]}\n"))
+        print_warning(f"LICENSE is a placeholder for {license_id}: replace it with the full text")
+    else:
+        write_text_lf(target, f"SPDX-License-Identifier: {license_id}\n"
+                              f"Copyright (c) {year} {holder}\n")
+    return target
+
+
+# README badges whose value mirrors a catalog alias (or the wrapper for Gradle):
+# label in the shields.io URL -> (catalog alias, badge colour). The colour is
+# part of the match so only the generated badges are touched.
+README_BADGES = {
+    'Kotlin': ('kotlin', '7F52FF'),
+    'JDK': ('jdk', 'ED8B00'),
+    'Gradle': ('gradle', '02303A'),
+    'Ktor': ('ktor', '087CFA'),
+    'JavaFX': ('javafx', '007396'),
+    'Spring%20Boot': ('spring-boot', '6DB33F'),
+}
+CATALOG_VERSION_LINE_RE = re.compile(r'^([A-Za-z][\w-]*)\s*=\s*"([^"]*)"\s*$', re.MULTILINE)
+
+
+def catalog_versions(catalog_path: Path) -> Dict[str, str]:
+    """Return alias -> version from the [versions] section of a catalog."""
+    try:
+        text = catalog_path.read_text(encoding='utf-8')
+    except OSError:
+        return {}
+    section = text.split('[libraries]', 1)[0].split('[plugins]', 1)[0]
+    if '[versions]' in section:
+        section = section.split('[versions]', 1)[1]
+    return {m.group(1): m.group(2) for m in CATALOG_VERSION_LINE_RE.finditer(section)}
+
+
+def sync_readme_badges(project_root: Path) -> List[str]:
+    """
+    Rewrite the version badges in README.md from the project's own catalog
+    and wrapper. The badges are rendered once at 'init' from the tool
+    defaults; 'versions --update' changes the catalog afterwards and the
+    README used to keep the old number (Kotlin 2.4.20 badge next to a 2.5.0
+    catalog). Returns the list of changes made.
+    """
+    readme = project_root / 'README.md'
+    if not readme.is_file():
+        return []
+    values = catalog_versions(project_root / 'gradle' / 'libs.versions.toml')
+    wrapper = project_root / 'gradle' / 'wrapper' / 'gradle-wrapper.properties'
+    if wrapper.is_file():
+        try:
+            gradle = _extract_gradle_version(wrapper.read_text(encoding='utf-8'))
+        except Exception:
+            gradle = None
+        if gradle:
+            values['gradle'] = gradle
+    text = readme.read_text(encoding='utf-8')
+    changes: List[str] = []
+    for label, (alias, colour) in README_BADGES.items():
+        target = values.get(alias)
+        if not target:
+            continue
+        pattern = re.compile(r'(badge/' + re.escape(label) + r'-)([^-]*)(-' + colour + r')')
+
+        def replace(match, target=target, label=label):
+            if match.group(2) != target:
+                changes.append(f"{label.replace('%20', ' ')} badge: '{match.group(2)}' -> {target}")
+            return match.group(1) + target + match.group(3)
+
+        text = pattern.sub(replace, text)
+    if changes:
+        write_text_lf(readme, text)
+    return changes
 
 
 def detect_root_group(root_path: Path) -> Optional[str]:
@@ -5453,6 +5733,12 @@ def handle_subproject_command(args: argparse.Namespace,
 
     # Get template arguments and set defaults (including boolean defaults like enable_clikt)
     arguments = metadata.get_arguments()
+    # Server templates (ktor, springboot) declare server_port: in a multiproject
+    # the new module takes the next free port after the existing services
+    # unless --config server_port=... says otherwise.
+    if any(arg.context_key == 'server_port' for arg in arguments) and 'server_port' not in context:
+        context['server_port'] = str(next_free_server_port(root_path))
+        print_info(f"Server port: {context['server_port']}")
     for arg in arguments:
         if arg.context_key and arg.context_key not in context:
             if arg.default is not None:
@@ -5494,9 +5780,11 @@ def handle_subproject_command(args: argparse.Namespace,
     print("=" * 70)
     print(f"  Adding Subproject: {args.name}")
     print("=" * 70)
+    apply_package_context(context, args.name)
     print_info(f"Template: {args.template}")
     print_info(f"Root project: {root_path}")
     print_info(f"Target directory: {root_path / args.name}")
+    print_info(f"Package: {context['package']}")
     print()
 
     # Create subproject
@@ -5942,6 +6230,10 @@ def handle_versions_command(args: argparse.Namespace) -> int:
                 print_success(f"Updated gradle: {gradle_update['current']} -> {new_version}")
             except Exception as e:
                 print_error(f"Failed to update gradle: {e}")
+
+        # README badges follow the catalog (Kotlin, JDK, Gradle, Ktor, ...)
+        for change in sync_readme_badges(root_path):
+            print_success(f"README {change}")
 
     elif args.update and not (updates or gradle_update):
         print("No updates available.")

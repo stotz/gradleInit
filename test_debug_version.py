@@ -44,7 +44,10 @@ print(f"Working directory: {test_dir}\n")
 
 # Keep PATH and friends: a bare environment hides git and the JDK from gradleInit.
 import os
-env = {**os.environ, 'HOME': str(test_dir), 'USERPROFILE': str(test_dir)}
+env = {**os.environ, 'HOME': str(test_dir), 'USERPROFILE': str(test_dir),
+       # HOME is redirected, so git has no identity: provide one for the initial commit
+       'GIT_AUTHOR_NAME': 'gradleInit test', 'GIT_AUTHOR_EMAIL': 'test@example.com',
+       'GIT_COMMITTER_NAME': 'gradleInit test', 'GIT_COMMITTER_EMAIL': 'test@example.com'}
 result = subprocess.run(
     cmd,
     cwd=test_dir,

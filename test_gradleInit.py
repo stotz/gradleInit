@@ -346,8 +346,10 @@ class TestTemplateGeneration(unittest.TestCase):
         self.assertTrue((project_path / '.editorconfig').exists())
 
         # Check source files
-        main_kt = project_path / 'src' / 'main' / 'kotlin' / 'Main.kt'
+        # Sources live in the package directory (group com.test -> com/test)
+        main_kt = project_path / 'src' / 'main' / 'kotlin' / 'com' / 'test' / 'Main.kt'
         self.assertTrue(main_kt.exists())
+        self.assertFalse((project_path / 'src' / 'main' / 'kotlin' / 'Main.kt').exists())
 
         # Check content was rendered (no {{ }} left)
         content = main_kt.read_text()
@@ -485,8 +487,9 @@ class TestTemplateGeneration(unittest.TestCase):
         self.assertIn('libs.kotlin.reflect', build_gradle)
 
         # Check application files
-        self.assertTrue((project_path / 'src' / 'main' / 'kotlin' / 'Application.kt').exists())
-        self.assertTrue((project_path / 'src' / 'main' / 'kotlin' / 'HelloController.kt').exists())
+        pkg_dir = project_path / 'src' / 'main' / 'kotlin' / 'com' / 'test'
+        self.assertTrue((pkg_dir / 'Application.kt').exists())
+        self.assertTrue((pkg_dir / 'HelloController.kt').exists())
         self.assertTrue((project_path / 'src' / 'main' / 'resources' / 'application.properties').exists())
 
     def test_springboot_gradle_build(self):
@@ -532,7 +535,7 @@ class TestTemplateGeneration(unittest.TestCase):
         self.assertIn('libs.logback', build_gradle)
 
         # Check application file
-        app_file = project_path / 'src' / 'main' / 'kotlin' / 'Application.kt'
+        app_file = project_path / 'src' / 'main' / 'kotlin' / 'com' / 'test' / 'Application.kt'
         self.assertTrue(app_file.exists())
 
         app_content = app_file.read_text()
@@ -866,7 +869,7 @@ class TestStaleConfigGeneration(unittest.TestCase):
     so it never exercised this bug.
     """
 
-    TEMPLATES = ['kotlin-single', 'kotlin-multi', 'ktor', 'springboot', 'kotlin-javaFX', 'java-library', 'java-single']
+    TEMPLATES = ['kotlin-single', 'kotlin-multi', 'ktor', 'springboot', 'kotlin-javaFX', 'java-library', 'java-single', 'kotlin-library']
     VERSION_KEYS = ('kotlin_version', 'jdk_version', 'gradle_version')
 
     @classmethod
@@ -919,9 +922,12 @@ class TestStaleConfigGeneration(unittest.TestCase):
         return home, env
 
     def _run_init(self, env, projects_dir, template, project_name):
+        # --no-interactive: the fresh HOME has no modules, and the module
+        # prompt must not be reached (on Windows isatty() is True even for
+        # stdin=DEVNULL, so the prompt would be shown and die with EOFError).
         return subprocess.run(
             [sys.executable, gradleinit_path, 'init', project_name,
-             '--template', template, '--group', 'com.test'],
+             '--template', template, '--group', 'com.test', '--no-interactive'],
             cwd=str(projects_dir), env=env,
             capture_output=True, text=True,
             stdin=subprocess.DEVNULL, timeout=300)
@@ -1487,7 +1493,7 @@ class TestTemplateRepositoryPolicy(unittest.TestCase):
     precedence silently (PREFER_PROJECT is Gradle's default) and bypass an
     internal mirror configured via repository_url."""
 
-    STANDALONE = ['java-library', 'java-single', 'kotlin-single', 'kotlin-javaFX', 'ktor', 'springboot']
+    STANDALONE = ['java-library', 'java-single', 'kotlin-library', 'kotlin-single', 'kotlin-javaFX', 'ktor', 'springboot']
     ROOTS = ['multiproject-root', 'kotlin-multi']
 
     @classmethod
@@ -1554,6 +1560,11 @@ class TestJavaSingleTemplate(unittest.TestCase):
         home.mkdir()
         cls.env['HOME'] = str(home)
         cls.env['USERPROFILE'] = str(home)
+        # HOME is redirected, so git has no identity: provide one for the initial commit
+        for _k in ('GIT_AUTHOR_NAME', 'GIT_COMMITTER_NAME'):
+            cls.env.setdefault(_k, 'gradleInit test')
+        for _k in ('GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_EMAIL'):
+            cls.env.setdefault(_k, 'test@example.com')
 
     @classmethod
     def tearDownClass(cls):
@@ -1616,13 +1627,279 @@ class TestJavaSingleTemplate(unittest.TestCase):
                                 capture_output=True, text=True, timeout=300)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('Group from root project: ch.example.mp', result.stdout)
-        main = root / 'svc' / 'src' / 'main' / 'java' / 'ch' / 'example' / 'mp' / 'Main.java'
-        self.assertTrue(main.is_file(), 'subproject sources must use the root group')
+        self.assertIn('Package: ch.example.mp.svc', result.stdout)
+        # package = root group + module suffix, sources in the package directory
+        main = root / 'svc' / 'src' / 'main' / 'java' / 'ch' / 'example' / 'mp' / 'svc' / 'Main.java'
+        self.assertTrue(main.is_file(), 'subproject sources must use the root group plus module suffix')
+        self.assertIn('package ch.example.mp.svc;', main.read_text(encoding='utf-8'))
         build = (root / 'svc' / 'build.gradle.kts').read_text(encoding='utf-8')
         self.assertIn('id("java-common-conventions")', build)
-        self.assertIn('mainClass.set("ch.example.mp.Main")', build)
+        self.assertIn('mainClass.set("ch.example.mp.svc.Main")', build)
         catalog = (root / 'gradle' / 'libs.versions.toml').read_text(encoding='utf-8')
         self.assertIn('junit-platform-launcher', catalog)
+
+    def test_two_ktor_subprojects_get_distinct_packages_and_ports(self):
+        if not (self.templates / 'ktor' / 'TEMPLATE.md').exists():
+            self.skipTest('ktor template not found')
+        cmd = [sys.executable, gradleinit_path, 'init', 'mp2',
+               '--template', str(self.templates / 'multiproject-root'),
+               '--group', 'ch.example.swix', '--no-interactive']
+        result = subprocess.run(cmd, cwd=self.workdir, env=self.env,
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        root = self.workdir / 'mp2'
+        for name in ('fileact-connector', 'fileact-simulator'):
+            cmd = [sys.executable, gradleinit_path, 'subproject', name,
+                   '--template', str(self.templates / 'ktor')]
+            result = subprocess.run(cmd, cwd=root, env=self.env,
+                                    capture_output=True, text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        base = ('src', 'main', 'kotlin', 'ch', 'example', 'swix', 'fileact')
+        app_c = root / 'fileact-connector' / Path(*base) / 'connector' / 'Application.kt'
+        app_s = root / 'fileact-simulator' / Path(*base) / 'simulator' / 'Application.kt'
+        self.assertTrue(app_c.is_file(), 'connector sources in package directory')
+        self.assertTrue(app_s.is_file(), 'simulator sources in package directory')
+        self.assertIn('package ch.example.swix.fileact.connector', app_c.read_text(encoding='utf-8'))
+        self.assertIn('package ch.example.swix.fileact.simulator', app_s.read_text(encoding='utf-8'))
+        yaml_c = (root / 'fileact-connector' / 'src' / 'main' / 'resources' / 'application.yaml').read_text(encoding='utf-8')
+        yaml_s = (root / 'fileact-simulator' / 'src' / 'main' / 'resources' / 'application.yaml').read_text(encoding='utf-8')
+        self.assertIn('ch.example.swix.fileact.connector.ApplicationKt.module', yaml_c)
+        self.assertIn('ch.example.swix.fileact.simulator.ApplicationKt.module', yaml_s)
+        # second service on the next free port, not 8080 twice
+        self.assertIn('port: 8080', yaml_c)
+        self.assertIn('port: 8081', yaml_s)
+
+
+class TestKotlinLibraryTemplate(unittest.TestCase):
+    """kotlin-library: Kotlin library without main class; maven-publish and
+    sources jar standalone, plain conventions module as subproject."""
+
+    @classmethod
+    def setUpClass(cls):
+        sibling = Path(gradleinit_path).resolve().parent.parent / 'gradleInitTemplates'
+        if not (sibling / 'kotlin-library' / 'TEMPLATE.md').exists():
+            raise unittest.SkipTest('local gradleInitTemplates checkout not found')
+        cls.templates = sibling
+        cls.workdir = Path(tempfile.mkdtemp(prefix='gradleInit_kotlinlib_'))
+        cls.env = os.environ.copy()
+        home = cls.workdir / 'home'
+        home.mkdir()
+        cls.env['HOME'] = str(home)
+        cls.env['USERPROFILE'] = str(home)
+        # HOME is redirected, so git has no identity: provide one for the initial commit
+        for _k in ('GIT_AUTHOR_NAME', 'GIT_COMMITTER_NAME'):
+            cls.env.setdefault(_k, 'gradleInit test')
+        for _k in ('GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_EMAIL'):
+            cls.env.setdefault(_k, 'test@example.com')
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.workdir, ignore_errors=True)
+
+    def _init(self, name, *extra):
+        cmd = [sys.executable, gradleinit_path, 'init', name,
+               '--template', str(self.templates / 'kotlin-library'),
+               '--group', 'ch.example.lib', '--no-interactive', *extra]
+        result = subprocess.run(cmd, cwd=self.workdir, env=self.env,
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return self.workdir / name
+
+    def test_default_is_publishable_library_without_main(self):
+        project = self._init('lib_default', '--config',
+                             'publish_repository_url=https://maven.pkg.github.com/acme/lib')
+        build = (project / 'build.gradle.kts').read_text(encoding='utf-8')
+        self.assertIn('alias(libs.plugins.kotlin.jvm)', build)
+        self.assertIn('`java-library`', build)
+        self.assertIn('`maven-publish`', build)
+        self.assertIn('withSourcesJar()', build)
+        self.assertIn('create<MavenPublication>("maven")', build)
+        self.assertIn('.orElse("https://maven.pkg.github.com/acme/lib")', build)
+        self.assertIn('Component.Type.LIBRARY', build)
+        self.assertNotIn('application', build.replace('applicationName', ''))
+        self.assertNotIn('mainClass', build)
+        self.assertNotIn('shadow', build)
+        src = project / 'src' / 'main' / 'kotlin' / 'ch' / 'example' / 'lib' / 'Greeter.kt'
+        self.assertTrue(src.is_file())
+        self.assertIn('package ch.example.lib', src.read_text(encoding='utf-8'))
+        self.assertTrue((project / 'src' / 'test' / 'kotlin' / 'ch' / 'example' / 'lib' / 'GreeterTest.kt').is_file())
+        catalog = (project / 'gradle' / 'libs.versions.toml').read_text(encoding='utf-8')
+        self.assertIn('kotlin-jvm = { id = "org.jetbrains.kotlin.jvm"', catalog)
+        self.assertIn('mockk', catalog)
+        readme = (project / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('includeBuild("../lib_default")', readme)
+        self.assertIn('ch.example.lib:lib_default', readme)
+        self.assertIn('FAIL_ON_PROJECT_REPOS', (project / 'settings.gradle.kts').read_text(encoding='utf-8'))
+        # README badge links to LICENSE, so LICENSE exists (config default MIT)
+        self.assertTrue((project / 'LICENSE').is_file())
+        self.assertIn('MIT License', (project / 'LICENSE').read_text(encoding='utf-8'))
+
+    def test_publish_opt_out(self):
+        project = self._init('lib_nopub', '--config', 'enable_publish=false')
+        build = (project / 'build.gradle.kts').read_text(encoding='utf-8')
+        self.assertNotIn('maven-publish', build)
+        self.assertNotIn('publishing {', build)
+        self.assertNotIn('## Publish', (project / 'README.md').read_text(encoding='utf-8'))
+
+    def test_subproject_uses_kotlin_conventions(self):
+        cmd = [sys.executable, gradleinit_path, 'init', 'mp',
+               '--template', str(self.templates / 'multiproject-root'),
+               '--group', 'ch.example.mp', '--no-interactive']
+        result = subprocess.run(cmd, cwd=self.workdir, env=self.env,
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        root = self.workdir / 'mp'
+        cmd = [sys.executable, gradleinit_path, 'subproject', 'shared-model',
+               '--template', str(self.templates / 'kotlin-library')]
+        result = subprocess.run(cmd, cwd=root, env=self.env,
+                                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        build = (root / 'shared-model' / 'build.gradle.kts').read_text(encoding='utf-8')
+        self.assertIn('id("kotlin-common-conventions")', build)
+        self.assertIn('`java-library`', build)
+        self.assertNotIn('maven-publish', build)
+        src = root / 'shared-model' / 'src' / 'main' / 'kotlin' / 'ch' / 'example' / 'mp' / 'shared' / 'model' / 'Greeter.kt'
+        self.assertTrue(src.is_file(), 'subproject sources in root group + module suffix package')
+        self.assertIn('package ch.example.mp.shared.model', src.read_text(encoding='utf-8'))
+        self.assertIn('include("shared-model")', (root / 'settings.gradle.kts').read_text(encoding='utf-8'))
+        readme = (root / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('  shared-model/', readme, 'root README structure block lists the module')
+        self.assertIn('Kotlin Library (subproject)', readme)
+        catalog = (root / 'gradle' / 'libs.versions.toml').read_text(encoding='utf-8')
+        self.assertIn('mockk', catalog)
+        self.assertTrue(catalog.endswith('\n'), 'merged catalog must end with a newline')
+
+
+class TestReadmeBadgeSync(unittest.TestCase):
+    """sync_readme_badges rewrites the version badges from the project's own
+    catalog and wrapper, so README and catalog never disagree after
+    'versions --update'."""
+
+    def _project(self):
+        root = Path(tempfile.mkdtemp(prefix='badges_'))
+        (root / 'gradle' / 'wrapper').mkdir(parents=True)
+        (root / 'gradle' / 'libs.versions.toml').write_text(
+            '[versions]\njdk = "25"\nkotlin = "2.5.0"\nktor = "3.6.2"\n\n'
+            '[libraries]\nx = { module = "a:b", version.ref = "ktor" }\n', encoding='utf-8')
+        (root / 'gradle' / 'wrapper' / 'gradle-wrapper.properties').write_text(
+            'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.9.3-bin.zip\n',
+            encoding='utf-8')
+        (root / 'README.md').write_text(
+            '[![Kotlin](https://img.shields.io/badge/Kotlin-2.4.20-7F52FF.svg?logo=kotlin)](https://kotlinlang.org)\n'
+            '[![Ktor](https://img.shields.io/badge/Ktor--087CFA.svg?logo=ktor)](https://ktor.io)\n'
+            '[![Gradle](https://img.shields.io/badge/Gradle-9.x-02303A.svg?logo=gradle)](https://gradle.org)\n'
+            '[![JDK](https://img.shields.io/badge/JDK-25-ED8B00.svg?logo=openjdk)](https://openjdk.org)\n'
+            '[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)\n', encoding='utf-8')
+        return root
+
+    def test_badges_follow_catalog_and_wrapper(self):
+        root = self._project()
+        try:
+            changes = gradleInit.sync_readme_badges(root)
+            self.assertEqual(len(changes), 3, changes)
+            text = (root / 'README.md').read_text(encoding='utf-8')
+            self.assertIn('badge/Kotlin-2.5.0-7F52FF', text)
+            self.assertIn('badge/Ktor-3.6.2-087CFA', text)
+            self.assertIn('badge/Gradle-9.9.3-02303A', text)
+            self.assertIn('badge/JDK-25-ED8B00', text)
+            self.assertIn('badge/License-MIT-blue', text)
+            self.assertEqual(gradleInit.sync_readme_badges(root), [], 'second run is a no-op')
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_without_readme_nothing_happens(self):
+        root = Path(tempfile.mkdtemp(prefix='badges_'))
+        try:
+            self.assertEqual(gradleInit.sync_readme_badges(root), [])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestWriteLicenseFile(unittest.TestCase):
+    """write_license_file: MIT full text, placeholder for Apache/GPL, nothing
+    for Proprietary or an unset license."""
+
+    def test_mit_apache_proprietary(self):
+        root = Path(tempfile.mkdtemp(prefix='license_'))
+        try:
+            ctx = {'license': 'MIT', 'company': 'Acme AG', 'year': 2026}
+            self.assertIsNotNone(gradleInit.write_license_file(root, ctx))
+            text = (root / 'LICENSE').read_text(encoding='utf-8')
+            self.assertIn('MIT License', text)
+            self.assertIn('Copyright (c) 2026 Acme AG', text)
+            (root / 'LICENSE').unlink()
+            ctx = {'license': 'Apache-2.0', 'author': 'Urs', 'year': 2026}
+            gradleInit.write_license_file(root, ctx)
+            text = (root / 'LICENSE').read_text(encoding='utf-8')
+            self.assertIn('SPDX-License-Identifier: Apache-2.0', text)
+            self.assertIn('apache.org/licenses/LICENSE-2.0', text)
+            (root / 'LICENSE').unlink()
+            self.assertIsNone(gradleInit.write_license_file(root, {'license': 'Proprietary'}))
+            self.assertIsNone(gradleInit.write_license_file(root, {}))
+            self.assertFalse((root / 'LICENSE').exists())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestNextFreeServerPort(unittest.TestCase):
+    """next_free_server_port: default 8080 in an empty root, otherwise one
+    above the highest port the existing modules listen on."""
+
+    def test_default_without_services(self):
+        root = Path(tempfile.mkdtemp(prefix='ports_'))
+        try:
+            self.assertEqual(gradleInit.next_free_server_port(root), 8080)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_reads_ktor_yaml_and_spring_properties(self):
+        root = Path(tempfile.mkdtemp(prefix='ports_'))
+        try:
+            a = root / 'a' / 'src' / 'main' / 'resources'
+            a.mkdir(parents=True)
+            (a / 'application.yaml').write_text('ktor:\n  deployment:\n    port: 8080\n', encoding='utf-8')
+            b = root / 'b' / 'src' / 'main' / 'resources'
+            b.mkdir(parents=True)
+            (b / 'application.properties').write_text('server.port=8085\n', encoding='utf-8')
+            self.assertEqual(gradleInit.used_server_ports(root), [8080, 8085])
+            self.assertEqual(gradleInit.next_free_server_port(root), 8086)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestPackageDerivation(unittest.TestCase):
+    """module_package_suffix / apply_package_context: subproject packages are
+    the root group plus a suffix from the module name."""
+
+    def test_module_package_suffix(self):
+        cases = {
+            'fileact-connector': 'fileact.connector',
+            'My_Mod2': 'my.mod2',
+            '3d-view': '_3d.view',
+            'fun': 'fun_',
+            'svc': 'svc',
+        }
+        for name, expected in cases.items():
+            self.assertEqual(gradleInit.module_package_suffix(name), expected, name)
+
+    def test_init_package_is_group(self):
+        ctx = {'group': 'ch.acme.app'}
+        gradleInit.apply_package_context(ctx)
+        self.assertEqual(ctx['package'], 'ch.acme.app')
+        self.assertEqual(ctx['package_path'], 'ch/acme/app')
+        self.assertEqual(ctx['group_path'], 'ch/acme/app')
+
+    def test_subproject_package_adds_module_suffix(self):
+        ctx = {'group': 'ch.acme.app'}
+        gradleInit.apply_package_context(ctx, 'fileact-core')
+        self.assertEqual(ctx['package'], 'ch.acme.app.fileact.core')
+        self.assertEqual(ctx['package_path'], 'ch/acme/app/fileact/core')
+
+    def test_explicit_package_is_kept(self):
+        ctx = {'group': 'ch.acme.app', 'package': 'ch.acme.custom'}
+        gradleInit.apply_package_context(ctx, 'whatever')
+        self.assertEqual(ctx['package'], 'ch.acme.custom')
+        self.assertEqual(ctx['package_path'], 'ch/acme/custom')
 
 
 class TestDetectRootGroup(unittest.TestCase):
@@ -1691,17 +1968,16 @@ class TestGradlewExecutableBitInIndex(unittest.TestCase):
 # ============================================================================
 
 def run_tests(verbosity=2):
-    """Run all tests"""
-    # Create test suite
-    loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
+    """Run every TestCase in this module.
 
-    # Add all test classes
-    suite.addTests(loader.loadTestsFromTestCase(TestGitHubURLParsing))
-    suite.addTests(loader.loadTestsFromTestCase(TestTemplateGeneration))
-    suite.addTests(loader.loadTestsFromTestCase(TestIntegration))
-    suite.addTests(loader.loadTestsFromTestCase(TestJinja2Features))
-    suite.addTests(loader.loadTestsFromTestCase(TestPerformance))
+    Until v0078 this built a hand-picked suite of five classes, so the classes
+    added since (repository policy, java-single, root group, index modes,
+    package derivation, ...) only ran under 'python -m unittest' and in CI,
+    never through run_all_tests.sh. Loading the module makes the local run
+    and the CI run the same set.
+    """
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromModule(sys.modules[__name__])
 
     # Run tests
     runner = unittest.TextTestRunner(verbosity=verbosity)

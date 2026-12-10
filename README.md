@@ -45,12 +45,13 @@ A comprehensive single-file Python tool for creating professional Kotlin/Gradle 
 <!-- vregion:begin -->
 | Template | Description | Key Dependencies |
 |----------|-------------|------------------|
-| `kotlin-single` | Single-module CLI application | Clikt <!--v:clikt-->5.2.0<!--/v-->, Shadow <!--v:shadow-->9.6.1<!--/v--> |
+| `kotlin-single` | Single-module CLI application | Clikt <!--v:clikt-->5.2.1<!--/v-->, Shadow <!--v:shadow-->9.6.1<!--/v--> |
 | `kotlin-multi` | Multi-module with buildSrc | Shadow <!--v:shadow-->9.6.1<!--/v--> |
-| `ktor` | Ktor HTTP server | Ktor <!--v:ktor-->3.6.1<!--/v-->, Logback <!--v:logback-->1.6.7<!--/v--> |
-| `springboot` | Spring Boot REST API | Spring Boot <!--v:spring-boot-->4.1.2<!--/v--> |
+| `ktor` | Ktor HTTP server | Ktor <!--v:ktor-->3.6.2<!--/v-->, Logback <!--v:logback-->1.6.8<!--/v--> |
+| `springboot` | Spring Boot REST API | Spring Boot <!--v:spring-boot-->4.2.0<!--/v--> |
 | `kotlin-javaFX` | JavaFX desktop application | JavaFX <!--v:javafx-->27.0.1.1<!--/v-->, Ikonli <!--v:ikonli-->12.4.0<!--/v--> |
 | `java-library` | Pure Java library module | JUnit <!--v:junit-->6.1.3<!--/v-->, AssertJ <!--v:assertj-->3.27.7<!--/v--> |
+| `kotlin-library` | Kotlin library module (maven-publish) | Kotlin <!--v:kotlin-->2.5.0<!--/v-->, MockK <!--v:mockk-->1.14.13<!--/v--> |
 | `java-single` | Pure Java application (main class) | JUnit <!--v:junit-->6.1.3<!--/v-->, AssertJ <!--v:assertj-->3.27.7<!--/v--> |
 | `multiproject-root` | Root for multi-module projects | All above available |
 <!-- vregion:end -->
@@ -59,16 +60,16 @@ A comprehensive single-file Python tool for creating professional Kotlin/Gradle 
 
 ```
 <!-- versions:begin -->
-Kotlin:      2.4.21 (via kotlin_version variable)
+Kotlin:      2.5.0 (via kotlin_version variable)
 JUnit:       6.1.3
 AssertJ:     3.27.7
-MockK:       1.14.12
+MockK:       1.14.13
 Shadow:      9.6.1
-Ktor:        3.6.1
-Spring Boot: 4.1.2
+Ktor:        3.6.2
+Spring Boot: 4.2.0
 JavaFX:      27.0.1.1
-Logback:     1.6.7
-Clikt:       5.2.0<!-- versions:end -->
+Logback:     1.6.8
+Clikt:       5.2.1<!-- versions:end -->
 ```
 
 ---
@@ -145,7 +146,7 @@ gradleInit (Main Tool)
     |
     +-- gradleInitTemplates (Project Templates)
     |       - kotlin-single, kotlin-multi, ktor, springboot, kotlin-javaFX
-    |       - java-library, java-single
+    |       - java-library, java-single, kotlin-library
     |       - multiproject-root for multi-module projects
     |       - Signed with CHECKSUMS.sha256 + CHECKSUMS.sig
     |
@@ -212,10 +213,18 @@ cd enterprise-app
 gradleInit subproject core --template kotlin-single
 gradleInit subproject api --template ktor
 gradleInit subproject web --template springboot
+gradleInit subproject shared --template kotlin-library
 
 # 3. Build all
 ./gradlew build
 ```
+
+Each subproject takes the root's group and gets its own package below it
+(`api` -> `com.enterprise.api`, `fileact-connector` -> `com.enterprise.fileact.connector`),
+so two modules never share an `ApplicationKt`. Server templates (ktor, springboot)
+listen on the next free port after the services already in the root (8080, 8081, ...);
+`--config server_port=9000` and `--config package=...` override both. The root
+README's project-structure block is extended with every module.
 
 ### Template Management
 

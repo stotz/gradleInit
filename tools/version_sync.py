@@ -12,6 +12,8 @@ This tool keeps the following derived locations in sync with that SSoT:
                                   (kotlin_version, DEFAULT_GRADLE_VERSION)
     - READMEs                     gradleInit/README.md
                                   gradleInitTemplates/kotlin-javaFX/README.md
+    - CI workflow env             gradleInit/.github/workflows/ci.yml
+                                  (GRADLE_VERSION, KOTLIN_VERSION)
 
 It is a maintenance tool and is intentionally NOT part of the gradleInit.py CLI.
 It expects gradleInit and gradleInitTemplates checked out as siblings.
@@ -66,6 +68,7 @@ TEMPLATES = [
     "kotlin-javaFX",
     "java-library",
     "java-single",
+    "kotlin-library",
     "multiproject-root",
 ]
 
@@ -204,6 +207,42 @@ def check_tool_defaults(gradleinit_text: str, ssot: Dict[str, str]) -> List[str]
         )
 
     return errors
+
+
+# CI workflow env entries that mirror an SSoT alias: env name -> alias
+CI_ENV_ALIASES = {"GRADLE_VERSION": "gradle", "KOTLIN_VERSION": "kotlin"}
+CI_ENV_RE = re.compile(r'^(\s*(GRADLE_VERSION|KOTLIN_VERSION):\s*")([^"]+)(")', re.M)
+
+
+def check_ci_env(text: str, ssot: Dict[str, str], name: str) -> List[str]:
+    """Verify the version env entries of the CI workflow against the SSoT."""
+    errors: List[str] = []
+    seen = set()
+    for match in CI_ENV_RE.finditer(text):
+        env_name, value = match.group(2), match.group(3)
+        seen.add(env_name)
+        target = ssot.get(CI_ENV_ALIASES[env_name])
+        if target and value != target:
+            errors.append(f"{name}: {env_name} is {value}, SSoT says {target}")
+    for env_name in CI_ENV_ALIASES:
+        if env_name not in seen:
+            errors.append(f"{name}: {env_name} not found")
+    return errors
+
+
+def apply_ci_env(text: str, ssot: Dict[str, str]) -> Tuple[str, List[str]]:
+    """Return (new_text, changes) with the CI env versions set to the SSoT."""
+    changes: List[str] = []
+
+    def replace(match):
+        env_name, value = match.group(2), match.group(3)
+        target = ssot.get(CI_ENV_ALIASES[env_name])
+        if not target or value == target:
+            return match.group(0)
+        changes.append(f"ci.yml {env_name}: {value} -> {target}")
+        return match.group(1) + target + match.group(4)
+
+    return CI_ENV_RE.sub(replace, text), changes
 
 
 def check_readme_spans(text: str, ssot: Dict[str, str], name: str) -> List[str]:
@@ -408,6 +447,10 @@ def run_check(root: Path) -> List[str]:
         errors += check_readme_spans(text, ssot, "kotlin-javaFX/README.md")
         errors += check_vregion_strict(text, "kotlin-javaFX/README.md")
 
+    ci_yml = gradleinit / ".github" / "workflows" / "ci.yml"
+    if ci_yml.exists():
+        errors += check_ci_env(ci_yml.read_text(encoding="utf-8"), ssot, "ci.yml")
+
     return errors
 
 
@@ -452,6 +495,13 @@ def run_apply(root: Path) -> List[str]:
         if span_changes or block_changes:
             _write_lf(readme, text)
             changes += span_changes + block_changes
+
+    ci_yml = gradleinit / ".github" / "workflows" / "ci.yml"
+    if ci_yml.exists():
+        new_text, ci_changes = apply_ci_env(ci_yml.read_text(encoding="utf-8"), ssot)
+        if ci_changes:
+            _write_lf(ci_yml, new_text)
+            changes += ci_changes
 
     return changes
 

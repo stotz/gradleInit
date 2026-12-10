@@ -153,8 +153,25 @@ for repo in "${REPOS[@]}"; do
     if [[ "$branch" != "main" ]]; then
         echo "Warning: $repo is not on main branch (current: $branch)"
     fi
+
+    # Executable bit in the index: on Windows (core.fileMode=false) a script
+    # added with 'git add' lands as 100644 and is not executable after a Linux
+    # checkout. Every tracked file with a shebang (gradlew, *.sh, *.sh.raw,
+    # *.py entry points) must be 100755 before it is released.
+    non_exec=$(git ls-files -s | awk '$1 == "100644" {print $4}' | while IFS= read -r f; do
+        if [[ -f "$f" ]] && [[ "$(head -c 2 "$f" 2>/dev/null)" == "#!" ]]; then
+            printf '%s\n' "$f"
+        fi
+    done)
+    if [[ -n "$non_exec" ]]; then
+        echo "Error: $repo has shebang files tracked as 100644 (not executable):"
+        printf '  %s\n' $non_exec
+        echo "Fix (then commit):"
+        printf '  git update-index --chmod=+x %s\n' $non_exec
+        exit 1
+    fi
 done
-echo "[OK] All repositories clean"
+echo "[OK] All repositories clean, scripts executable in the index"
 
 # Get current version (for display only; replacements below are version-agnostic)
 cd "${DEVL_DIR}/gradleInit"
